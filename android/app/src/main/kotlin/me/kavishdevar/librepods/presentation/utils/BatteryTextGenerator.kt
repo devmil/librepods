@@ -46,6 +46,13 @@ fun rememberRelativeTime(timestampMillis: Long): String {
     }
 }
 
+/**
+ * Debug details go on their own line below the value: appended to the same line, the changing
+ * relative time made the text wrap on and off every second, so the card kept jumping.
+ */
+private fun debugLine(source: String, relativeTime: String): String =
+    "\n" + "$source, $relativeTime".replace(' ', '\u00A0')
+
 @Composable
 fun createAirPodsBatteryRichText(
     battery: Set<Battery>,
@@ -79,7 +86,7 @@ fun createAirPodsBatteryRichText(
                     BatteryStatus.NOT_CHARGING -> "\\icon{Circle}"
                     BatteryStatus.UNKNOWN, BatteryStatus.DISCONNECTED -> "\\icon{CircleDotted}"
                 }
-                "\\icon{$leftIconName} " + statusIcon + " ${leftLevel}%" + if (LocalDebugMode.current) " (${left.source}, ${rememberRelativeTime(left.timestamp)})\n" else ""
+                "\\icon{$leftIconName} " + statusIcon + " ${leftLevel}%" + if (LocalDebugMode.current) debugLine(left.source.name, rememberRelativeTime(left.timestamp)) + "\n" else ""
             } else ""
 
         val rightBatteryText =
@@ -89,7 +96,7 @@ fun createAirPodsBatteryRichText(
                     BatteryStatus.NOT_CHARGING -> "\\icon{Circle}"
                     BatteryStatus.UNKNOWN, BatteryStatus.DISCONNECTED -> "\\icon{CircleDotted}"
                 }
-                "\\icon{$rightIconName} " + statusIcon + " ${rightLevel}%" + if (LocalDebugMode.current) " (${right.source}, ${rememberRelativeTime(right.timestamp)})\n" else ""
+                "\\icon{$rightIconName} " + statusIcon + " ${rightLevel}%" + if (LocalDebugMode.current) debugLine(right.source.name, rememberRelativeTime(right.timestamp)) + "\n" else ""
 
             } else ""
 
@@ -113,7 +120,7 @@ fun createAirPodsBatteryRichText(
             BatteryStatus.NOT_CHARGING -> "\\icon{Circle}"
             BatteryStatus.UNKNOWN, BatteryStatus.DISCONNECTED -> "\\icon{CircleDotted}"
         }
-        "\\icon{$airPodsCaseIconName} " + statusIcon + " ${caseLevel}%" + if (LocalDebugMode.current) " (${case.source}, ${rememberRelativeTime(case.timestamp)})" else ""
+        "\\icon{$airPodsCaseIconName} " + statusIcon + " ${caseLevel}%" + if (LocalDebugMode.current) debugLine(case.source.name, rememberRelativeTime(case.timestamp)) else ""
     } else ""
 
     return richText(
