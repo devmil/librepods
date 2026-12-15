@@ -80,6 +80,7 @@ import me.kavishdevar.librepods.presentation.widgets.BatteryWidget
 import me.kavishdevar.librepods.utils.MediaController
 import me.kavishdevar.librepods.utils.calculateLevel
 import java.time.ZoneOffset
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.collections.getOrNull
 import kotlin.time.Duration
 import kotlin.time.toJavaInstant
@@ -105,6 +106,12 @@ class LibrePodsService: Service() {
     private val eldDecoder = EldDecoder()
 
     private val wavWriters = mutableMapOf<Recording, WavWriter>()
+
+    /**
+     * Devices whose first ear detection report on the current connection hasn't arrived yet.
+     * That first report describes how the AirPods already are, not the user putting them in.
+     */
+    private val awaitingEarBaseline = ConcurrentHashMap.newKeySet<MacAddress>()
 
     private val appleRepository by lazy {
         (application as LibrePodsApplication).appleRepository
@@ -399,11 +406,12 @@ class LibrePodsService: Service() {
             }
         }
 
+        awaitingEarBaseline.add(device.macAddress)
         device.connect()
 
         Log.i(
             TAG,
-            "Device connected: ${device.macAddress.toRedactedString()} (${device.javaClass.simpleName})"
+            "Device connected:${device.macAddress.toRedactedString()} (${device.javaClass.simpleName})"
         )
 
         _devices.update { it + (device.macAddress to device) }
@@ -780,8 +788,28 @@ class LibrePodsService: Service() {
                         )
                         val earDetectionEnabled = earDetectionCtrlCmdValue[0] == 0x01.toByte() || deviceSettings.earDetectionEnabled // temporary, cache broken (?)
                         Log.d(TAG, "ear detection enabled: $earDetectionEnabled")
-                        if (earDetectionEnabled) {
-                            processComponentStateChange(
+                        // Only the AACP channel reports ear state while connected; anything else comes
+                        // from BLE advertisements, e.g. while the AirPods are in use on another device.
+                        val connected = device.connectionState.value == ConnectionState.CONNECTED
+                        val isBaseline = connected && awaitingEarBaseline.remove(device.macAddress)
+                        when {
+                            !earDetectionEnabled -> Unit
+
+                            !connected -> Log.d(
+                                TAG,
+                                "ignoring ear state from advertisements, device isn't connected to this phone"
+                            )
+
+                            // Connecting audio and pressing play here would pull the AirPods away
+                            // from another device whenever the link to this phone comes back.
+                            isBaseline -> {
+                                Log.d(TAG, "first ear state on this connection, leaving audio as it is")
+                                if (earPresenceOf(state.componentState) != EarPresence.NONE) {
+                                    showIsland(device = device, type = IslandType.CONNECTED)
+                                }
+                            }
+
+                            else -> processComponentStateChange(
                                 device = device,
                                 previousComponentState = previousState.componentState,
                                 newComponentState = state.componentState,
