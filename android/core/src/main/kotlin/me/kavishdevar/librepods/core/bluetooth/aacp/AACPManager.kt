@@ -18,6 +18,7 @@
 
 package me.kavishdevar.librepods.core.bluetooth.aacp
 
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
 import android.os.ParcelUuid
 import android.os.SystemClock
@@ -76,7 +77,6 @@ import kotlin.time.Duration.Companion.seconds
 private val COMMAND_REPLY_TIMEOUT = 3.seconds
 private val PROBE_TIMEOUT = 3.seconds
 private val REINIT_GRACE = 1500.milliseconds
-private val CHANNEL_CLOSED_RECHECK_DELAY = 1.seconds
 private val WATCHDOG_INTERVAL = 20.seconds
 private val WATCHDOG_SILENCE_THRESHOLD = 60.seconds
 private const val WATCHDOG_MAX_FAILURES = 3
@@ -210,14 +210,12 @@ class AACPManager(private val device: AppleDevice) {
                     }
                 }
 
-                // The remote side closed our channel while we still consider it ours (no disconnect()
-                // or reconnect replaced it): check whether we can get it back.
+                // Don't reconnect right away when the remote side closed the channel: that usually
+                // means the AirPods moved to another device (e.g. a Mac) and dropped the link, and
+                // connecting again would page them back to the phone. The watchdog reclaims the
+                // channel later if the link to the phone is still up.
                 if (this@AACPManager.socket === socket) {
-                    Log.w(TAG, "AACP channel closed unexpectedly")
-                    channelScope.launch {
-                        delay(CHANNEL_CLOSED_RECHECK_DELAY)
-                        if (this@AACPManager.socket === socket) ensureChannelAlive("channel closed by remote")
-                    }
+                    Log.w(TAG, "AACP channel closed by the remote side")
                 }
             }
         } ?: run {
@@ -707,6 +705,14 @@ class AACPManager(private val device: AppleDevice) {
         }
     }
 
+    /** Whether the phone currently has a Bluetooth link (ACL) to the AirPods. */
+    private fun isLinkConnected(): Boolean = try {
+        BluetoothDevice::class.java.getMethod("isConnected").invoke(device.bluetoothDevice) as Boolean
+    } catch (e: Exception) {
+        Log.w(TAG, "couldn't read the link state", e)
+        false
+    }
+
     private fun startWatchdog() {
         watchdogJob?.cancel()
         watchdogJob = channelScope.launch {
@@ -714,6 +720,7 @@ class AACPManager(private val device: AppleDevice) {
             while (isActive) {
                 delay(WATCHDOG_INTERVAL)
                 if (socket == null) break // disconnected on purpose
+                if (!isLinkConnected()) continue // AirPods are elsewhere; nothing to reclaim
                 val silentFor = SystemClock.elapsedRealtime() - lastPacketReceivedAt
                 if (silentFor < WATCHDOG_SILENCE_THRESHOLD.inWholeMilliseconds) continue
 
@@ -738,6 +745,12 @@ class AACPManager(private val device: AppleDevice) {
 
     private suspend fun checkChannel(reason: String): ChannelCheck {
         if (socket == null) return ChannelCheck.FAILED // disconnected on purpose
+        if (!isLinkConnected()) {
+            // Opening an L2CAP channel without a link pages the AirPods and pulls them away from
+            // whatever device they are using now (e.g. a Mac). Never do that from here.
+            Log.i(TAG, "not reclaiming the AACP channel ($reason): the AirPods are not connected to this phone")
+            return ChannelCheck.FAILED
+        }
 
         val probeSentAt = SystemClock.elapsedRealtime()
         if (socket?.isConnected == true && sendNotificationRequest()) {
