@@ -20,6 +20,7 @@ import me.kavishdevar.librepods.core.utils.GestureFeedback
 import me.kavishdevar.librepods.database.LibrePodsDatabase
 import me.kavishdevar.librepods.presentation.overlays.IslandWindow
 import me.kavishdevar.librepods.presentation.overlays.ProximityCardWindow
+import me.kavishdevar.librepods.presentation.widgets.DeviceWidgetUpdater
 import me.kavishdevar.librepods.repository.AppDataRepository
 import me.kavishdevar.librepods.repository.AppleRepository
 import me.kavishdevar.librepods.repository.HeartRateRepository
@@ -94,6 +95,8 @@ class LibrePodsApplication: Application(), XposedServiceHelper.OnServiceListener
         ProcessLifecycleOwner.get().lifecycle.addObserver(this)
 
         GestureFeedback.init(this)
+
+        DeviceWidgetUpdater.publishPickerPreview(this)
 
         super<Application>.onCreate()
 

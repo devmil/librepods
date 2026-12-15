@@ -463,4 +463,29 @@
     <string name="show_close_button">Show close button</string>
     <string name="angular_velocity">Angular velocity</string>
     <string name="test_head_gestures">Test Head Gestures</string>
+    <!-- Device widget -->
+    <string name="device_widget_description">Battery, listening mode and quick controls for your AirPods.</string>
+    <string name="widget_service_not_running">LibrePods isn\'t running. Tap to open the app.</string>
+    <string name="widget_no_device">No AirPods found. Tap to open the app.</string>
+    <string name="widget_preview">Preview</string>
+    <string name="widget_device">Device</string>
+    <string name="widget_theme">Theme</string>
+    <string name="widget_colors">Colors</string>
+    <string name="widget_color_app">Same as app</string>
+    <string name="widget_color_wallpaper">Wallpaper colors</string>
+    <string name="widget_color_custom">Custom color</string>
+    <string name="widget_background_opacity">Background opacity</string>
+    <string name="widget_corner_radius">Corner radius</string>
+    <string name="widget_corner_radius_system">Use launcher default</string>
+    <string name="widget_content">Content</string>
+    <string name="widget_show_battery">Show battery</string>
+    <string name="widget_show_conversation_awareness">Show Conversation Awareness</string>
+    <string name="widget_show_disconnect">Show disconnect button</string>
+    <string name="widget_button_style">Listening mode buttons</string>
+    <string name="widget_button_labels">Text labels</string>
+    <string name="widget_button_icons">Icons</string>
+    <string name="widget_button_style_description">Buttons switch to icons automatically when the widget is too small for labels.</string>
+    <string name="widget_layout_description">Resize the widget to show more or less: a one-row widget shows a condensed header with the listening mode buttons.</string>
+    <string name="widget_done">Done</string>
+    <string name="widget_cancel">Cancel</string>
 </resources>

@@ -15,4 +15,7 @@ interface WidgetConfigDao {
 
     @Upsert
     suspend fun upsert(widgetConfig: WidgetConfigEntity)
+
+    @Query("DELETE FROM WidgetConfigEntity WHERE appWidgetId IN (:appWidgetIds)")
+    suspend fun deleteByIds(appWidgetIds: List<Int>)
 }

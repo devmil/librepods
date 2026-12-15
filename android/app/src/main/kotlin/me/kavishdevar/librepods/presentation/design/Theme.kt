@@ -58,7 +58,7 @@ import me.kavishdevar.librepods.presentation.icons.MaterialIcons
 val ColorScheme.sectionHeader: Color
     get() = onBackground.copy(alpha = 0.6f)
 
-private val DefaultDarkColorScheme = darkColorScheme(
+internal val DefaultDarkColorScheme = darkColorScheme(
     background = Color(0xFF000000),
     onBackground = Color(0xFFFFFFFF),
     surfaceContainer = Color(0xFF000000),
@@ -77,7 +77,7 @@ private val DefaultDarkColorScheme = darkColorScheme(
     surfaceContainerHighest = Color(0xFF545454)
 )
 
-private val DefaultLightColorScheme = lightColorScheme(
+internal val DefaultLightColorScheme = lightColorScheme(
     background = Color(0xFFF2F2F7),
     onBackground = Color(0xFF000000),
     surfaceContainer = Color(0xFFF2F2F7),

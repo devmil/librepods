@@ -42,6 +42,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -72,11 +76,13 @@ import me.kavishdevar.librepods.core.devices.hasSameState
 import me.kavishdevar.librepods.core.utils.redactMac
 import me.kavishdevar.librepods.data.app.LibrePodsIntents
 import me.kavishdevar.librepods.database.app.AppSettingsEntity
+import me.kavishdevar.librepods.billing.BillingManager
 import me.kavishdevar.librepods.presentation.activities.MainActivity
 import me.kavishdevar.librepods.presentation.overlays.IslandType
 import me.kavishdevar.librepods.presentation.overlays.IslandWindow
 import me.kavishdevar.librepods.presentation.overlays.ProximityCardWindow
 import me.kavishdevar.librepods.presentation.widgets.BatteryWidget
+import me.kavishdevar.librepods.presentation.widgets.DeviceWidgetUpdater
 import me.kavishdevar.librepods.utils.MediaController
 import me.kavishdevar.librepods.utils.calculateLevel
 import java.time.ZoneOffset
@@ -88,6 +94,13 @@ private const val TAG = "LibrePodsService"
 
 @SuppressLint("MissingPermission")
 class LibrePodsService: Service() {
+    companion object {
+        private val _instance = MutableStateFlow<LibrePodsService?>(null)
+
+        /** The running service, used by the home screen widget to read live device state. */
+        val instance: StateFlow<LibrePodsService?> = _instance.asStateFlow()
+    }
+
     inner class LocalBinder : Binder() {
         fun getService(): LibrePodsService = this@LibrePodsService
     }
@@ -296,6 +309,9 @@ class LibrePodsService: Service() {
         }
 
         startForegroundNotification()
+
+        _instance.value = this
+        DeviceWidgetUpdater.requestUpdate(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -306,17 +322,18 @@ class LibrePodsService: Service() {
                     val device = devices.value[macAddress]
                     device?.connect()
                 }
+                LibrePodsIntents.ACTION_DISCONNECT -> {
+                    val device = resolveDevice(intent)
+                    if (device != null) {
+                        Log.i(TAG, "Disconnecting device ${device.macAddress.toRedactedString()} on request")
+                        device.disconnect()
+                    } else {
+                        Log.w(TAG, "No device found to disconnect")
+                    }
+                }
                 LibrePodsIntents.ACTION_SET_ANC_MODE -> {
-                    val appWidgetId = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, -1)
-                    val macAddress = intent.getStringExtra(LibrePodsIntents.Extras.MAC_ADDRESS)?.let { MacAddress(it) }
-
                     val ancMode = intent.getIntExtra(LibrePodsIntents.Extras.ANC_MODE, -1)
-                    val device =
-                        widgetConfigRepository.widgetConfigs.value.find { it.appWidgetId == appWidgetId }
-                            ?.let { config ->
-                                devices.value[config.macAddress]
-                            } ?: devices.value[macAddress]
-                        ?: devices.value.values.firstOrNull { it.connectionState.value == ConnectionState.CONNECTED }
+                    val device = resolveDevice(intent)
 
                     if (device != null && ancMode != -1) {
                         Log.i(
@@ -333,13 +350,44 @@ class LibrePodsService: Service() {
                         Log.w(TAG, "No connected Apple device found or invalid ANC mode: $ancMode")
                     }
                 }
+                LibrePodsIntents.ACTION_SET_CONVERSATION_AWARENESS -> {
+                    val device = resolveDevice(intent)
+                    if (!intent.hasExtra(LibrePodsIntents.Extras.ENABLED)) {
+                        Log.w(TAG, "Missing extra for conversation awareness")
+                    } else if (!BillingManager.provider.isPremium.value) {
+                        Log.w(TAG, "Conversation awareness requires premium, ignoring request")
+                    } else if (device is AppleDevice) {
+                        val enabled = intent.getBooleanExtra(LibrePodsIntents.Extras.ENABLED, false)
+                        Log.i(TAG, "Setting conversation awareness to $enabled for device ${device.macAddress.toRedactedString()}")
+                        device.setControlCommand(ControlCommandIdentifier.CONVERSATION_DETECT_CONFIG, enabled)
+                    } else {
+                        Log.w(TAG, "No connected Apple device found for conversation awareness")
+                    }
+                }
             }
         }
 
         return super.onStartCommand(intent, flags, startId)
     }
 
+    /**
+     * Finds the device an intent (from a notification or a widget) refers to: an explicit MAC
+     * address wins, then the device configured for the widget, then the first connected device.
+     */
+    private fun resolveDevice(intent: Intent): Device<*, *, *>? {
+        val macAddress = intent.getStringExtra(LibrePodsIntents.Extras.MAC_ADDRESS)?.let { MacAddress(it) }
+        val appWidgetId = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID)
+
+        return macAddress?.let { devices.value[it] }
+            ?: widgetConfigRepository.widgetConfigs.value
+                .find { it.appWidgetId == appWidgetId }
+                ?.let { devices.value[it.macAddress] }
+            ?: devices.value.values.firstOrNull { it.connectionState.value == ConnectionState.CONNECTED }
+    }
+
     override fun onDestroy() {
+        if (_instance.value === this) _instance.value = null
+        DeviceWidgetUpdater.requestUpdate(this)
         unregisterBluetoothReceivers()
         bleManager.stop()
         serviceCoroutineScope.cancel("Service stopped")
@@ -556,6 +604,7 @@ class LibrePodsService: Service() {
                 }
 
                 observeAppleState(device)
+                observeAppleStateForWidgets(device)
                 observeAppleSettings(device)
                 observeAppleMetadata(device)
                 observeAppleMicrophoneFrames(device)
@@ -608,6 +657,17 @@ class LibrePodsService: Service() {
                 }
 
                 islandWindow.updateSettings(settings)
+
+                if (
+                    oldAppSettings.iconStyle != settings.iconStyle ||
+                    oldAppSettings.colorStyle != settings.colorStyle ||
+                    oldAppSettings.overrideMaterialColor != settings.overrideMaterialColor ||
+                    oldAppSettings.paletteStyle != settings.paletteStyle ||
+                    oldAppSettings.contrastLevel != settings.contrastLevel
+                ) {
+                    DeviceWidgetUpdater.requestUpdate(this@LibrePodsService)
+                }
+
                 oldAppSettings = settings
             }
         }
@@ -889,6 +949,28 @@ class LibrePodsService: Service() {
                 }
                 previousState = state
             }
+        }
+    }
+
+    /** Refreshes the device widgets whenever something they display changes. */
+    private fun observeAppleStateForWidgets(device: AppleDevice) {
+        serviceCoroutineScope.launch {
+            combine(
+                device.connectionState,
+                device.state.map { state ->
+                    listOf(
+                        state.battery.map { Triple(it.component, it.level, it.status) }.toSet(),
+                        state.controlStates[ControlCommandIdentifier.LISTENING_MODE]?.toList(),
+                        state.controlStates[ControlCommandIdentifier.ALLOW_OFF_OPTION]?.toList(),
+                        state.controlStates[ControlCommandIdentifier.CONVERSATION_DETECT_CONFIG]?.toList(),
+                    )
+                },
+                device.metadata.map { it.name to it.model }
+            ) { connectionState, widgetState, metadata -> Triple(connectionState, widgetState, metadata) }
+                .distinctUntilChanged()
+                .collect {
+                    DeviceWidgetUpdater.requestUpdate(this@LibrePodsService)
+                }
         }
     }
 

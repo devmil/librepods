@@ -198,6 +198,8 @@ dependencies {
 //    compileOnly(files("../../../framework-classes.jar"))
     implementation(libs.androidx.healthconnect.client)
     implementation(libs.materialKolor.material3)
+    implementation(libs.glance.appwidget)
+    implementation(libs.androidx.work.runtime)
 }
 
 aboutLibraries {
