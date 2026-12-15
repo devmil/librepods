@@ -20,11 +20,17 @@ package me.kavishdevar.librepods.core.bluetooth.aacp
 
 import android.bluetooth.BluetoothSocket
 import android.os.ParcelUuid
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import me.kavishdevar.librepods.core.bluetooth.aacp.packet.AACPPacket
 import me.kavishdevar.librepods.core.bluetooth.aacp.packet.AACPPacketType
 import me.kavishdevar.librepods.core.bluetooth.aacp.packet.AudioSourcePacket
@@ -67,13 +73,42 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
+private val COMMAND_REPLY_TIMEOUT = 3.seconds
+private val PROBE_TIMEOUT = 3.seconds
+private val REINIT_GRACE = 1500.milliseconds
+private val CHANNEL_CLOSED_RECHECK_DELAY = 1.seconds
+private val WATCHDOG_INTERVAL = 20.seconds
+private val WATCHDOG_SILENCE_THRESHOLD = 60.seconds
+private const val WATCHDOG_MAX_FAILURES = 3
+
 class AACPManager(private val device: AppleDevice) {
     private val macParts = device.macAddress.value.split(":")
     private val TAG = "AACPManager[${macParts[0]}:${macParts[1]}:${macParts[2]}]"
 
+    @Volatile
     private var socket: BluetoothSocket? = null
 
     private val rtBuddyManager = RTBuddyManager(::sendPacket)
+
+    /*
+     * Some OEMs (e.g. Xiaomi HyperOS) ship their own AirPods integration that opens an AACP channel
+     * of its own. The AirPods only talk to the channel that connected last, so once the system
+     * connects after us our socket stays open but goes silent: commands are dropped and no state
+     * updates arrive anymore. We detect that silence and take the channel back by reconnecting.
+     */
+    private val channelScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val channelMutex = Mutex()
+    private var watchdogJob: Job? = null
+
+    /** [SystemClock.elapsedRealtime] of the last packet received on the current socket. */
+    @Volatile
+    private var lastPacketReceivedAt = 0L
+
+    /** Incremented whenever a new socket is connected, to tell connections apart. */
+    @Volatile
+    private var connectionGeneration = 0
+
+    private enum class ChannelCheck { ALIVE, RECLAIMED, FAILED }
 
     private suspend fun sendDelayedInitPackets() {
         socket?.let {
@@ -97,10 +132,24 @@ class AACPManager(private val device: AppleDevice) {
         }
     }
 
+    /**
+     * Synchronized: the service and the device can both start a connection at the same moment
+     * (e.g. when the AirPods connect), which used to open two AACP channels in parallel.
+     */
+    @Synchronized
     fun connect(): Boolean {
         if (socket != null && socket!!.isConnected) {
             Log.i(TAG, "Already connected")
             return true
+        }
+        // a socket that failed to connect or went stale: close it so its read loop ends
+        socket?.let { stale ->
+            socket = null
+            try {
+                stale.close()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error closing stale socket", e)
+            }
         }
         try {
             socket = device.createSocket(ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a"),  4097)
@@ -122,6 +171,10 @@ class AACPManager(private val device: AppleDevice) {
                 Log.i(TAG, "connected!")
             }
 
+            connectionGeneration++
+            lastPacketReceivedAt = SystemClock.elapsedRealtime()
+            startWatchdog()
+
             CoroutineScope(Dispatchers.IO).launch {
                 sendDelayedInitPackets()
                 delay(3.seconds) // just android stuff ig
@@ -137,6 +190,7 @@ class AACPManager(private val device: AppleDevice) {
                         val bytesRead = socket.inputStream.read(buffer)
                         var data: ByteArray
                         if (bytesRead > 0) {
+                            lastPacketReceivedAt = SystemClock.elapsedRealtime()
                             data = buffer.copyOfRange(0, bytesRead)
                             try {
                                 processPacket(data)
@@ -146,11 +200,23 @@ class AACPManager(private val device: AppleDevice) {
                             }
 
                         } else if (bytesRead == -1) {
-                            Log.i("AirPodsService", "socket closed (bytesRead = -1)")
+                            Log.i(TAG, "socket closed (bytesRead = -1)")
+                            break
                         }
                     } catch (e: Exception) {
                         Log.i(TAG, "Error reading data, we have probably disconnected.")
                         e.printStackTrace()
+                        break
+                    }
+                }
+
+                // The remote side closed our channel while we still consider it ours (no disconnect()
+                // or reconnect replaced it): check whether we can get it back.
+                if (this@AACPManager.socket === socket) {
+                    Log.w(TAG, "AACP channel closed unexpectedly")
+                    channelScope.launch {
+                        delay(CHANNEL_CLOSED_RECHECK_DELAY)
+                        if (this@AACPManager.socket === socket) ensureChannelAlive("channel closed by remote")
                     }
                 }
             }
@@ -614,7 +680,81 @@ class AACPManager(private val device: AppleDevice) {
             )
         }
 
-        return sendPacket(packet)
+        val generation = connectionGeneration
+        val sentAt = SystemClock.elapsedRealtime()
+        val sent = sendPacket(packet)
+        verifyDelivery(packet, generation, sentAt)
+        return sent
+    }
+
+    /**
+     * The AirPods answer a control command within about a second. If nothing at all arrives, the
+     * channel has most likely been taken over by another AACP client: reclaim it and resend.
+     */
+    private fun verifyDelivery(packet: AACPPacket, generation: Int, sentAt: Long) {
+        channelScope.launch {
+            delay(COMMAND_REPLY_TIMEOUT)
+            if (socket == null) return@launch // disconnected on purpose
+            if (connectionGeneration == generation && lastPacketReceivedAt >= sentAt) return@launch
+
+            val result = ensureChannelAlive("no reply to control command")
+            if (result != ChannelCheck.FAILED && connectionGeneration != generation) {
+                // sent on a channel that has since been replaced: deliver it on the new one
+                delay(REINIT_GRACE)
+                Log.i(TAG, "resending control command after reclaiming the channel")
+                sendPacket(packet)
+            }
+        }
+    }
+
+    private fun startWatchdog() {
+        watchdogJob?.cancel()
+        watchdogJob = channelScope.launch {
+            var failures = 0
+            while (isActive) {
+                delay(WATCHDOG_INTERVAL)
+                if (socket == null) break // disconnected on purpose
+                val silentFor = SystemClock.elapsedRealtime() - lastPacketReceivedAt
+                if (silentFor < WATCHDOG_SILENCE_THRESHOLD.inWholeMilliseconds) continue
+
+                when (ensureChannelAlive("silent for ${silentFor / 1000}s")) {
+                    ChannelCheck.FAILED -> if (++failures >= WATCHDOG_MAX_FAILURES) {
+                        Log.w(TAG, "giving up on reclaiming the AACP channel")
+                        break
+                    }
+                    else -> failures = 0
+                }
+            }
+        }
+    }
+
+    /**
+     * Probes the channel with a notification request, which the AirPods always answer, and
+     * reconnects if no answer arrives.
+     */
+    private suspend fun ensureChannelAlive(reason: String): ChannelCheck = channelMutex.withLock {
+        checkChannel(reason)
+    }
+
+    private suspend fun checkChannel(reason: String): ChannelCheck {
+        if (socket == null) return ChannelCheck.FAILED // disconnected on purpose
+
+        val probeSentAt = SystemClock.elapsedRealtime()
+        if (socket?.isConnected == true && sendNotificationRequest()) {
+            delay(PROBE_TIMEOUT)
+            if (lastPacketReceivedAt >= probeSentAt) return ChannelCheck.ALIVE
+        }
+
+        Log.w(TAG, "AACP channel is not answering ($reason), probably taken over by another app or the system. Reconnecting.")
+        val old = socket
+        socket = null
+        try {
+            old?.close()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error closing stale socket", e)
+        }
+
+        return if (connect()) ChannelCheck.RECLAIMED else ChannelCheck.FAILED
     }
 
     fun sendControlCommand(identifier: Byte, value: Byte): Boolean = sendControlCommand(identifier, byteArrayOf(value))
@@ -1026,6 +1166,8 @@ class AACPManager(private val device: AppleDevice) {
     }
 
     fun disconnect() {
+        watchdogJob?.cancel()
+        watchdogJob = null
         try {
             socket?.close()
         } catch (e: Exception) {
